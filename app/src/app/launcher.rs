@@ -137,7 +137,7 @@ impl App {
         });
     }
 
-    fn web_state(&self) -> Value {
+    pub(super) fn web_state(&self) -> Value {
         let (has_presence, ref rep) = self.discovery;
         let online_set: std::collections::HashSet<String> = rep
             .online_fingerprints
