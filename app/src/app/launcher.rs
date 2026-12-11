@@ -175,10 +175,14 @@ impl App {
                 }
             })
             .collect();
+        let self_fp = self.host.local_fingerprint();
         let unpaired_discovered: Vec<&nya_transport::connect::DiscoveredHost> = rep
             .discovered
             .iter()
-            .filter(|d| !saved_fps.contains(&d.fingerprint.to_ascii_lowercase()))
+            .filter(|d| {
+                let fp = d.fingerprint.to_ascii_lowercase();
+                !saved_fps.contains(&fp) && self_fp.as_deref() != Some(fp.as_str())
+            })
             .collect();
         json!({
             "version": crate::version(),
@@ -318,6 +322,12 @@ impl App {
                     return Some(Err(format!("保存失败：{e:#}")));
                 }
                 self.host.sync_client_relays(self.web.as_ref(), &req.relays, req.discovery_key.trim());
+                if !self.host.is_elevated() && self.host.is_installed() {
+                    self.notice(
+                        Kind::Info,
+                        "已保存到控制端；如需同步给本机 Windows 被控服务，请切到“本机”页点管理员授权",
+                    );
+                }
                 if self.cfg.relays.iter().all(|r| !r.is_usable()) {
                     self.discovery = (false, Default::default());
                     Ok(self.web_state())

@@ -496,6 +496,24 @@ impl HostPanel {
         self.push(web);
     }
 
+    pub fn is_elevated(&self) -> bool {
+        self.model.elevated
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.model.svc != SvcState::NotInstalled
+    }
+
+    /// This computer's own host certificate fingerprint (64-char lowercase hex), used to hide
+    /// "self" from the client's discovered online devices list.
+    pub fn local_fingerprint(&self) -> Option<String> {
+        if !self.model.fingerprint_hex.is_empty() {
+            return Some(self.model.fingerprint_hex.to_ascii_lowercase());
+        }
+        let der = std::fs::read(self.model.dir.join("identity.cert.der")).ok()?;
+        (!der.is_empty()).then(|| nya_transport::Fingerprint::of_der(&der).to_hex())
+    }
+
     /// Automatically mirror client relay & discovery settings into the local host config
     /// when `sync_client_relays` is enabled and we have admin access to the backend.
     pub fn sync_client_relays(
@@ -505,6 +523,9 @@ impl HostPanel {
         discovery_key: &str,
     ) {
         if !self.model.elevated || !self.model.cfg.sync_client_relays {
+            return;
+        }
+        if self.model.cfg.relays == relays && self.model.cfg.discovery_key == discovery_key {
             return;
         }
         let mut next = self.model.cfg.clone();

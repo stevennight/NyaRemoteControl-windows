@@ -236,7 +236,7 @@ impl App {
         start_in_tray: bool,
         start_link: Option<String>,
     ) -> Self {
-        Self {
+        let mut app = Self {
             start_link,
             offered: None,
             start_in_tray,
@@ -291,7 +291,13 @@ impl App {
             sync_extras: false,
             pending_virtual: None,
             normal_sizes: Default::default(),
+        };
+        if app.host.is_elevated() && (!app.cfg.relays.is_empty() || !app.cfg.discovery_key.is_empty()) {
+            let relays = app.cfg.relays.clone();
+            let dkey = app.cfg.discovery_key.clone();
+            app.host.sync_client_relays(None, &relays, &dkey);
         }
+        app
     }
 
     fn request_redraw(&self) {
