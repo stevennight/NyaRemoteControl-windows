@@ -1011,8 +1011,8 @@ impl App {
                         });
                     }
                     self.remember(|d| {
-                        d.route_mode = mode;
-                        d.preferred_relay = relay;
+                        d.route_mode = mode.clone();
+                        d.preferred_relay = relay.clone();
                     });
                 }
                 Action::Disconnect => self.end_session(Some((Kind::Info, "已断开连接".into()))),
