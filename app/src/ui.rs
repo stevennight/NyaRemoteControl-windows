@@ -35,6 +35,7 @@ pub enum Action {
     DismissTransfer(u64),
     CancelTransfer(u64),
     SetTransport(crate::net::Transport),
+    SetRoute(String, String),
     OpenFolder(std::path::PathBuf),
 }
 
@@ -315,6 +316,56 @@ fn mode_menu(ui: &mut egui::Ui, s: &Session, actions: &mut Vec<Action>) {
             ui.close_menu();
         }
     }
+    ui.separator();
+    let route_now = if !s.path_short.is_empty() {
+        format!("（当前：{}）", s.path_short)
+    } else {
+        String::new()
+    };
+    ui.label(RichText::new(format!("寻址路径{route_now}")).small().color(DIM));
+    let has_relays = !s.available_relays.is_empty();
+    for (key, name, enabled, tip) in [
+        ("auto", "自动（直连 → P2P → 中继）", true, "优先局域网/直连 IP，未通尝试 P2P 打洞，最后中继兜底"),
+        ("direct", "仅直连 IP", true, "只连接设备上填写的 IP/域名，不联系中继"),
+        ("p2p", "P2P 打洞（不通退回中继）", has_relays, "通过中继按设备 ID 打洞，打洞未通时自动退回中继并提示"),
+        ("relay", "强制中继", has_relays, "跳过直连与打洞，直接走中继服务器"),
+    ] {
+        ui.add_enabled_ui(enabled, |ui| {
+            if ui.selectable_label(s.route_mode == key, name).on_hover_text(tip).clicked() {
+                if s.route_mode != key {
+                    actions.push(Action::SetRoute(key.into(), s.preferred_relay.clone()));
+                }
+                ui.close_menu();
+            }
+        });
+    }
+    if has_relays && s.route_mode != "direct" {
+        ui.separator();
+        ui.label(RichText::new("中继服务器").small().color(DIM));
+        if ui
+            .selectable_label(s.preferred_relay.is_empty(), "自动（延迟最低）")
+            .clicked()
+        {
+            if !s.preferred_relay.is_empty() {
+                actions.push(Action::SetRoute(s.route_mode.clone(), String::new()));
+            }
+            ui.close_menu();
+        }
+        for srv in &s.available_relays {
+            let is_cur = !s.active_relay.is_empty()
+                && (s.active_relay.eq_ignore_ascii_case(srv)
+                    || s.active_relay.eq_ignore_ascii_case(&format!("{srv}:47101")));
+            let title = if is_cur { format!("{srv}（当前）") } else { srv.clone() };
+            let selected = s.preferred_relay.eq_ignore_ascii_case(srv);
+            if ui.selectable_label(selected, title).clicked() {
+                let target_mode = if s.route_mode == "direct" { "relay".to_string() } else { s.route_mode.clone() };
+                if !selected || s.route_mode != target_mode {
+                    actions.push(Action::SetRoute(target_mode, srv.clone()));
+                }
+                ui.close_menu();
+            }
+        }
+    }
 }
 
 /// Relative mouse (locked in the window) on / off.
@@ -543,7 +594,11 @@ pub fn session_overlay(
     hovering_file: bool,
     actions: &mut Vec<Action>,
 ) {
-    let label = s.label.clone();
+    let label = if s.path_short.is_empty() {
+        s.label.clone()
+    } else {
+        format!("{} · {}", s.label, s.path_short)
+    };
     auto_hide_bar(
         ctx,
         "toolbar",
@@ -564,6 +619,9 @@ pub fn session_overlay(
                 let mut job = egui::text::LayoutJob::default();
                 let style = ui.style().clone();
                 RichText::new(&s.label).strong().color(Color32::WHITE).append_to(&mut job, &style, egui::FontSelection::Default, egui::Align::BOTTOM);
+                if !s.path_short.is_empty() {
+                    RichText::new(format!(" · {}", s.path_short)).small().color(DIM).append_to(&mut job, &style, egui::FontSelection::Default, egui::Align::BOTTOM);
+                }
                 if latency > 0.0 {
                     RichText::new(format!("  {latency:.0} ms")).small().color(color).append_to(&mut job, &style, egui::FontSelection::Default, egui::Align::BOTTOM);
                 }

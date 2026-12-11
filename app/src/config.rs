@@ -94,6 +94,8 @@ pub struct Defaults {
     pub transport: String,
     /// Routing path preference: "auto" | "direct" | "p2p" | "relay".
     pub route_mode: String,
+    /// Preferred relay server address ("" = auto / lowest RTT).
+    pub preferred_relay: String,
 }
 
 /// One folder shared with the host.
@@ -164,6 +166,7 @@ impl Default for Defaults {
             hdr: true,
             transport: "auto".into(),
             route_mode: "auto".into(),
+            preferred_relay: String::new(),
         }
     }
 }

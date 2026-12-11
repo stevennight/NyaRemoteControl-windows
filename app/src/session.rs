@@ -167,6 +167,11 @@ pub struct Session {
     pub transport: crate::net::Transport,
     pub via_tcp: Option<bool>,
     pub path_label: String,
+    pub path_short: String,
+    pub active_relay: String,
+    pub route_mode: String,
+    pub preferred_relay: String,
+    pub available_relays: Vec<String>,
     pub summary: Summary,
     last_tick: Instant,
     status_log: Instant,
@@ -220,6 +225,17 @@ impl Session {
         let start = params.start.clone();
         let multi_supported = link.neg.has(nya_proto::pb::Feature::MultiStream);
         let caps = params.caps.clone();
+        let route_mode = params.route_mode.as_str().to_string();
+        let preferred_relay = params.preferred_relay.clone();
+        let available_relays: Vec<String> = params
+            .relays
+            .iter()
+            .filter(|r| r.is_usable())
+            .map(|r| r.server.trim().to_string())
+            .collect();
+        let path_label = link.path.label();
+        let path_short = link.path.short_label();
+        let active_relay = link.path.relay_server().unwrap_or("").to_string();
         let routes = Arc::new(VideoRoutes::default());
         routes.set(0, Some(video_tx.clone()));
         let sinks = Sinks { ui: ui.clone(), video: routes.clone(), audio: audio_tx, stats: stats.clone(), clip: Default::default() };
@@ -271,7 +287,12 @@ impl Session {
             show_stats: false,
             transport: crate::net::Transport::Auto,
             via_tcp: None,
-            path_label: String::new(),
+            path_label,
+            path_short,
+            active_relay,
+            route_mode,
+            preferred_relay,
+            available_relays,
             summary: Summary::default(),
             last_tick: Instant::now(),
             status_log: Instant::now(),

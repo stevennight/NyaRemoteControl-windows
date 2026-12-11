@@ -552,6 +552,7 @@ impl App {
         let d_settings = self.cfg.settings_for(&p.address);
         let transport = net::Transport::parse(&d_settings.transport);
         let route_mode = nya_transport::RouteMode::parse(&d_settings.route_mode);
+        let preferred_relay = (!d_settings.preferred_relay.trim().is_empty()).then(|| d_settings.preferred_relay.clone());
         let relays = self.cfg.relays.clone();
         self.attempt += 1;
         let attempt = self.attempt;
@@ -569,6 +570,7 @@ impl App {
                     pinned,
                     relays,
                     route_mode,
+                    preferred_relay,
                     transport: transport.to_pref(false),
                 },
                 &id,
@@ -607,6 +609,7 @@ impl App {
                     pinned: invite.fingerprint,
                     relays,
                     route_mode: nya_transport::RouteMode::Auto,
+                    preferred_relay: None,
                     transport: transport.to_pref(false),
                 },
                 &id,
@@ -735,6 +738,7 @@ impl App {
             direct_targets,
             relays: self.cfg.relays.clone(),
             route_mode: nya_transport::RouteMode::parse(&d.route_mode),
+            preferred_relay: d.preferred_relay.clone(),
             pinned: link.server_fp,
             identity: self.identity.clone(),
             name: self.client_name(),
@@ -813,10 +817,11 @@ impl App {
         let t = match &self.session {
             None => "NyaRemoteControl".to_string(),
             Some(s) => {
-                let mut t = format!("{} — NyaRemoteControl", s.label);
-                if s.via_tcp == Some(true) {
-                    t += " · TCP";
-                }
+                let mut t = if !s.path_short.is_empty() {
+                    format!("{} — {} — NyaRemoteControl", s.label, s.path_short)
+                } else {
+                    format!("{} — NyaRemoteControl", s.label)
+                };
                 if let Some(st) = &s.stream {
                     let c = st.config.clone().unwrap_or_default();
                     t += &format!(" — {}x{}@{} {} {} kbps", c.width, c.height, s.summary.fps, st.encoder_name, s.summary.kbps);
@@ -995,6 +1000,20 @@ impl App {
                         let _ = s.net_tx.send(crate::events::NetCmd::SetTransport(t));
                     }
                     self.remember(|d| d.transport = t.key().into());
+                }
+                Action::SetRoute(mode, relay) => {
+                    if let Some(s) = &mut self.session {
+                        s.route_mode = mode.clone();
+                        s.preferred_relay = relay.clone();
+                        let _ = s.net_tx.send(crate::events::NetCmd::SetRoute {
+                            route_mode: nya_transport::RouteMode::parse(&mode),
+                            preferred_relay: relay.clone(),
+                        });
+                    }
+                    self.remember(|d| {
+                        d.route_mode = mode;
+                        d.preferred_relay = relay;
+                    });
                 }
                 Action::Disconnect => self.end_session(Some((Kind::Info, "已断开连接".into()))),
                 Action::PickFiles => {
@@ -1735,9 +1754,20 @@ impl ApplicationHandler<UiEvent> for App {
                         show_capture_note(&mut s.capture_note, &mut s.status, &st.capture_note);
                         s.server_stats = Some(st);
                     }
-                    UiEvent::Transport { tcp, label } => {
+                    UiEvent::Transport {
+                        tcp,
+                        label,
+                        short_label,
+                        relay_server,
+                        p2p_fallback_notice,
+                    } => {
                         s.via_tcp = Some(tcp);
                         s.path_label = label;
+                        s.path_short = short_label;
+                        s.active_relay = relay_server;
+                        if !p2p_fallback_notice.is_empty() {
+                            s.notice(p2p_fallback_notice, Duration::from_secs(6));
+                        }
                     }
                     UiEvent::Clipboard(t) => s.clipboard_from_host(t),
                     UiEvent::Reconnecting(msg) => {

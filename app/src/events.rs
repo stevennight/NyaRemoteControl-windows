@@ -21,6 +21,11 @@ pub enum NetCmd {
     CancelTransfer(u64),
     /// Connection mode changed ("auto" | "udp" | "tcp"): reconnect if needed.
     SetTransport(crate::net::Transport),
+    /// Routing mode / preferred relay changed: reconnect immediately.
+    SetRoute {
+        route_mode: nya_transport::RouteMode,
+        preferred_relay: String,
+    },
     /// Encoded MIC datagram.
     Mic(Vec<u8>),
     Quit,
@@ -84,8 +89,14 @@ pub enum UiEvent {
     /// A new decoded frame is ready in the frame store of this slot.
     Frame(u32),
     Reconnecting(String),
-    /// The session's connection: over TCP (QUIC over TCP) or UDP, plus full path label.
-    Transport { tcp: bool, label: String },
+    /// The session's connection: over TCP (QUIC over TCP) or UDP, plus path labels and fallback notice.
+    Transport {
+        tcp: bool,
+        label: String,
+        short_label: String,
+        relay_server: String,
+        p2p_fallback_notice: String,
+    },
     Disconnected(String),
     Hotkey(Hotkey),
     ConnectDone(ConnectDone),

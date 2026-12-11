@@ -38,6 +38,7 @@ pub struct Link {
     pub path: nya_transport::PathKind,
     pub direct_addr: Option<SocketAddr>,
     pub keepalive: Option<Arc<dyn Send + Sync>>,
+    pub p2p_fallback_notice: Option<String>,
 }
 
 /// How a session travels (setting `transport`).
@@ -160,6 +161,7 @@ pub async fn connect_plan(
     link.path = opened.path;
     link.direct_addr = opened.direct_addr;
     link.keepalive = opened.keepalive;
+    link.p2p_fallback_notice = opened.p2p_fallback_notice;
     Ok(link)
 }
 
@@ -286,6 +288,7 @@ async fn handshake(
         path,
         direct_addr: Some(addr),
         keepalive: None,
+        p2p_fallback_notice: None,
     })
 }
 
@@ -324,6 +327,7 @@ pub struct Params {
     pub direct_targets: Vec<String>,
     pub relays: Vec<nya_transport::RelayNodeConfig>,
     pub route_mode: nya_transport::RouteMode,
+    pub preferred_relay: String,
     pub pinned: Fingerprint,
     pub identity: Identity,
     pub name: String,
@@ -355,6 +359,8 @@ enum End {
     Lost(String),
     /// Reconnect over TCP (`true`) or UDP, for this reason.
     Switch(bool, String),
+    /// Reconnect with updated route mode / preferred relay.
+    SwitchRoute(String),
 }
 
 /// Run the session; reconnect for up to two minutes when the link drops.
@@ -380,6 +386,7 @@ pub async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedRece
                         pinned: Some(p.pinned),
                         relays: p.relays.clone(),
                         route_mode: p.route_mode,
+                        preferred_relay: (!p.preferred_relay.trim().is_empty()).then(|| p.preferred_relay.clone()),
                         transport: transport_mode.to_pref(prefer_tcp),
                     },
                     &p.identity,
@@ -405,6 +412,15 @@ pub async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedRece
                             c = cmds.recv() => match c {
                                 Some(NetCmd::Quit) | None => return,
                                 Some(NetCmd::Control(m)) => track(&mut p, &m),
+                                Some(NetCmd::SetTransport(t)) => {
+                                    p.transport = t;
+                                    break;
+                                }
+                                Some(NetCmd::SetRoute { route_mode, preferred_relay }) => {
+                                    p.route_mode = route_mode;
+                                    p.preferred_relay = preferred_relay;
+                                    break;
+                                }
                                 _ => {}
                             }
                         }
@@ -436,6 +452,10 @@ pub async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedRece
                 }
                 next = Some(if tcp { Transport::Tcp } else { Transport::Udp });
                 sinks.ui.send(UiEvent::Reconnecting(format!("{why}，正在改用 {}", if tcp { "TCP" } else { "UDP" })));
+            }
+            End::SwitchRoute(why) => {
+                tracing::info!("switching route: {why}");
+                sinks.ui.send(UiEvent::Reconnecting(why));
             }
         }
     }
@@ -472,10 +492,17 @@ async fn run(link: Link, p: &mut Params, cmds: &mut mpsc::UnboundedReceiver<NetC
         via_tcp,
         path,
         keepalive: _keepalive,
+        p2p_fallback_notice,
         ..
     } = link;
     sinks.ui.send(UiEvent::Connected);
-    sinks.ui.send(UiEvent::Transport { tcp: via_tcp, label: path.label() });
+    sinks.ui.send(UiEvent::Transport {
+        tcp: via_tcp,
+        label: path.label(),
+        short_label: path.short_label(),
+        relay_server: path.relay_server().unwrap_or("").to_string(),
+        p2p_fallback_notice: p2p_fallback_notice.unwrap_or_default(),
+    });
     // Auto: since when the host has reported bad loss on UDP.
     let mut bad_since: Option<Instant> = None;
     // Auto, on TCP: try UDP again now and then.
@@ -699,6 +726,14 @@ async fn run(link: Link, p: &mut Params, cmds: &mut mpsc::UnboundedReceiver<NetC
                         Transport::Tcp if !via_tcp => break End::Switch(true, "已选择 TCP".into()),
                         Transport::Udp if via_tcp => break End::Switch(false, "已选择 UDP".into()),
                         _ => {}
+                    }
+                }
+                Some(NetCmd::SetRoute { route_mode, preferred_relay }) => {
+                    if p.route_mode != route_mode || p.preferred_relay != preferred_relay {
+                        p.route_mode = route_mode;
+                        p.preferred_relay = preferred_relay;
+                        conn.close(0u32.into(), b"switch_route");
+                        break End::SwitchRoute("正在切换连接路径…".into());
                     }
                 }
                 Some(NetCmd::CancelTransfer(id)) => {
