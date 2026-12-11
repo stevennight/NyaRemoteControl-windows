@@ -80,6 +80,7 @@ impl State {
             server_name: cfg.display_name(),
             platform: "windows".into(),
             listen_port: port,
+            transport: nya_transport::RelayTransport::parse(&cfg.relay_transport),
         };
         *self.cfg.lock().unwrap() = cfg;
         if let Some(agent) = self.relay_agent.lock().unwrap().as_ref() {

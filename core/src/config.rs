@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub const ENCODERS: [&str; 5] = ["auto", "nvenc", "qsv", "amf", "software"];
+pub const RELAY_TRANSPORTS: [&str; 3] = ["auto", "udp", "tcp"];
 
 /// `server.toml`
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +38,8 @@ pub struct ServerConfig {
     pub relays: Vec<nya_transport::RelayNodeConfig>,
     /// Optional zero-knowledge passphrase to publish online presence encrypted end-to-end.
     pub discovery_key: String,
+    /// Host-to-relay transport mode: "auto" | "udp" | "tcp".
+    pub relay_transport: String,
 }
 
 impl Default for ServerConfig {
@@ -56,6 +59,7 @@ impl Default for ServerConfig {
             sync_client_relays: true,
             relays: Vec::new(),
             discovery_key: String::new(),
+            relay_transport: "auto".into(),
         }
     }
 }
@@ -95,6 +99,10 @@ impl ServerConfig {
         }
         if tracing_subscriber::EnvFilter::try_new(&self.log_level).is_err() {
             bail!("日志级别 {:?} 无效", self.log_level);
+        }
+        let rt = self.relay_transport.trim().to_ascii_lowercase();
+        if !rt.is_empty() && !RELAY_TRANSPORTS.contains(&rt.as_str()) {
+            bail!("未知中继传输方式 {:?}（可选：{}）", self.relay_transport, RELAY_TRANSPORTS.join(" / "));
         }
         Ok(())
     }

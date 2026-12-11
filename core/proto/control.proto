@@ -211,6 +211,7 @@ message Config {
   repeated RelayEntry relays = 12; // since 3
   string discovery_key = 13;       // since 3
   bool custom_relays = 14;         // since 3; inverted sync_client_relays (false = sync_client_relays true)
+  string relay_transport = 15;     // since 3; auto | udp | tcp (empty = auto)
 }
 
 // Replaces the whole config; the service validates, saves and applies it.

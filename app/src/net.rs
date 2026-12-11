@@ -778,7 +778,7 @@ async fn run(link: Link, p: &mut Params, cmds: &mut mpsc::UnboundedReceiver<NetC
                     break End::UserQuit;
                 }
             },
-            _ = udp_probe.tick(), if p.transport == Transport::Auto && via_tcp && probe.is_none()
+            _ = udp_probe.tick(), if p.transport == Transport::Auto && via_tcp && path.is_direct() && probe.is_none()
                 && p.prefer_tcp_until.is_none_or(|t| Instant::now() >= t) => {
                 let (addr, id, pinned) = (p.addr, p.identity.clone(), p.pinned);
                 probe = Some(tokio::spawn(async move {

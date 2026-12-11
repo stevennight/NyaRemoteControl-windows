@@ -114,6 +114,7 @@ async fn listen(state: Arc<State>, identity: Identity) -> Result<()> {
                 server_name: cfg.display_name(),
                 platform: "windows".into(),
                 listen_port: actual_port,
+                transport: nya_transport::RelayTransport::parse(&cfg.relay_transport),
             },
         );
         if let Some(old_agent) = state.relay_agent.lock().unwrap().replace(agent.clone()) {

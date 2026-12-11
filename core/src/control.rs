@@ -50,6 +50,7 @@ pub fn config_to_pb(c: &ServerConfig) -> cpb::Config {
             .collect(),
         discovery_key: c.discovery_key.clone(),
         custom_relays: !c.sync_client_relays,
+        relay_transport: c.relay_transport.clone(),
     }
 }
 
@@ -78,6 +79,11 @@ pub fn config_from_pb(c: cpb::Config) -> ServerConfig {
             })
             .collect(),
         discovery_key: c.discovery_key,
+        relay_transport: if c.relay_transport.trim().is_empty() {
+            "auto".into()
+        } else {
+            c.relay_transport.trim().to_ascii_lowercase()
+        },
     }
 }
 
