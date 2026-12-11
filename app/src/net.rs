@@ -353,6 +353,8 @@ pub struct Sinks {
     pub clip: Arc<crate::transfer::ClipFiles>,
 }
 
+const BAD_P2P_FOR: Duration = Duration::from_secs(12);
+
 enum End {
     UserQuit,
     Fatal(String),
@@ -361,6 +363,8 @@ enum End {
     Switch(bool, String),
     /// Reconnect with updated route mode / preferred relay.
     SwitchRoute(String),
+    /// P2P hole-punched UDP suffered high packet loss; escalate to relay (keeping UDP first).
+    FallbackRelay(String),
 }
 
 /// Run the session; reconnect for up to two minutes when the link drops.
@@ -369,12 +373,24 @@ pub async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedRece
     let mut lost_since: Option<Instant> = None;
     // The next connection's transport when switching (else the setting).
     let mut next: Option<Transport> = None;
+    let mut avoid_p2p_until: Option<Instant> = None;
+    let mut p2p_hold = FIRST_TCP_HOLD;
     loop {
         let l = match link.take() {
             Some(l) => l,
             None => {
                 let transport_mode = next.take().unwrap_or(p.transport);
                 let prefer_tcp = p.prefer_tcp_until.is_some_and(|t| Instant::now() < t);
+                let avoid_p2p = avoid_p2p_until.is_some_and(|t| Instant::now() < t);
+                let has_usable_relay = p.relays.iter().any(|r| r.is_usable());
+                let effective_route = if avoid_p2p
+                    && has_usable_relay
+                    && matches!(p.route_mode, nya_transport::RouteMode::Auto | nya_transport::RouteMode::P2p)
+                {
+                    nya_transport::RouteMode::Relay
+                } else {
+                    p.route_mode
+                };
                 let targets = if p.direct_targets.is_empty() {
                     vec![p.addr.to_string()]
                 } else {
@@ -385,7 +401,7 @@ pub async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedRece
                         direct_targets: targets,
                         pinned: Some(p.pinned),
                         relays: p.relays.clone(),
-                        route_mode: p.route_mode,
+                        route_mode: effective_route,
                         preferred_relay: (!p.preferred_relay.trim().is_empty()).then(|| p.preferred_relay.clone()),
                         transport: transport_mode.to_pref(prefer_tcp),
                     },
@@ -417,6 +433,7 @@ pub async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedRece
                                     break;
                                 }
                                 Some(NetCmd::SetRoute { route_mode, preferred_relay }) => {
+                                    avoid_p2p_until = None;
                                     p.route_mode = route_mode;
                                     p.preferred_relay = preferred_relay;
                                     break;
@@ -454,7 +471,14 @@ pub async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedRece
                 sinks.ui.send(UiEvent::Reconnecting(format!("{why}，正在改用 {}", if tcp { "TCP" } else { "UDP" })));
             }
             End::SwitchRoute(why) => {
+                avoid_p2p_until = None;
                 tracing::info!("switching route: {why}");
+                sinks.ui.send(UiEvent::Reconnecting(why));
+            }
+            End::FallbackRelay(why) => {
+                tracing::info!("P2P UDP loss high, escalating to relay: {why}");
+                avoid_p2p_until = Some(Instant::now() + p2p_hold);
+                p2p_hold = (p2p_hold * 2).min(Duration::from_secs(3600));
                 sinks.ui.send(UiEvent::Reconnecting(why));
             }
         }
@@ -609,14 +633,31 @@ async fn run(link: Link, p: &mut Params, cmds: &mut mpsc::UnboundedReceiver<NetC
                     Some(Msg::StreamError(e)) => sinks.ui.send(UiEvent::StreamError(e.slot, e.message)),
                     Some(Msg::DisplayChanged(d)) => tracing::info!("host displays changed: {} displays", d.displays.len()),
                     Some(Msg::ServerStats(s)) => {
-                        if p.transport == Transport::Auto && !via_tcp && s.slot == 0 {
-                            if s.path_loss_pct >= BAD_LOSS_PCT {
-                                let since = *bad_since.get_or_insert_with(Instant::now);
-                                if since.elapsed() >= BAD_FOR {
-                                    break End::Switch(true, format!("UDP 丢包严重（{:.0}%）", s.path_loss_pct));
+                        if s.slot == 0 && !via_tcp {
+                            let is_p2p_with_relay = matches!(path, nya_transport::PathKind::HolePunchedUdp)
+                                && p.relays.iter().any(|r| r.is_usable());
+                            if is_p2p_with_relay {
+                                if s.path_loss_pct >= BAD_LOSS_PCT {
+                                    let since = *bad_since.get_or_insert_with(Instant::now);
+                                    if since.elapsed() >= BAD_P2P_FOR {
+                                        conn.close(0u32.into(), b"p2p_loss_fallback_relay");
+                                        break End::FallbackRelay(format!(
+                                            "P2P 丢包严重（{:.0}%），正在切换至中继",
+                                            s.path_loss_pct
+                                        ));
+                                    }
+                                } else {
+                                    bad_since = None;
                                 }
-                            } else {
-                                bad_since = None;
+                            } else if p.transport == Transport::Auto {
+                                if s.path_loss_pct >= BAD_LOSS_PCT {
+                                    let since = *bad_since.get_or_insert_with(Instant::now);
+                                    if since.elapsed() >= BAD_FOR {
+                                        break End::Switch(true, format!("UDP 丢包严重（{:.0}%）", s.path_loss_pct));
+                                    }
+                                } else {
+                                    bad_since = None;
+                                }
                             }
                         }
                         sinks.ui.send(UiEvent::ServerStats(s));

@@ -498,9 +498,16 @@ async fn run_session(
                         if !multi_on {
                             s.slot = 0;
                         }
-                        if let Some(cap) = path_kind.relay_cap_kbps() {
-                            let ceiling = ((cap as u64 * 85) / 100).max(500) as u32;
+                        if path_kind.relay_cap_kbps().is_some() {
                             let cfg = s.config.get_or_insert_with(Default::default);
+                            let game = cfg.mode == pb::StreamMode::Game as i32;
+                            let use_dgram = dgram_on
+                                && match pb::VideoTransport::try_from(cfg.video_transport) {
+                                    Ok(pb::VideoTransport::Datagram) => true,
+                                    Ok(pb::VideoTransport::Stream) => false,
+                                    _ => game,
+                                };
+                            let ceiling = path_kind.clamp_video_kbps_with_fec(u32::MAX, use_dgram);
                             if cfg.bitrate_kbps == 0 || cfg.bitrate_kbps > ceiling {
                                 cfg.bitrate_kbps = ceiling;
                             }
@@ -708,7 +715,10 @@ async fn run_session(
                         // Adaptive bitrate works on the whole connection: its
                         // ceiling is the sum of the streams' configured rates.
                         stream_max.insert(s.slot, s.config.as_ref().map(|c| c.bitrate_kbps).unwrap_or(0));
-                        let max: u32 = path_kind.clamp_video_kbps(stream_max.values().sum());
+                        let max: u32 = path_kind.clamp_video_kbps_with_fec(
+                            stream_max.values().sum(),
+                            dgram.on.load(Ordering::Relaxed),
+                        );
                         let main = replay.starts.get(&0);
                         let requested = main.and_then(|r| r.config.as_ref()).map(|c| c.bitrate_policy).unwrap_or(0);
                         let mode = s.config.as_ref().map(|c| c.mode).unwrap_or(0);
