@@ -2318,7 +2318,7 @@ dependencies = [
 
 [[package]]
 name = "nya-app"
-version = "0.10.5"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2378,8 +2378,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nya-relay-proto"
+version = "0.1.0"
+dependencies = [
+ "hmac",
+ "rand 0.8.8",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nya-server"
-version = "0.10.5"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -2403,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "nya-server-cli"
-version = "0.10.5"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2416,7 +2429,7 @@ dependencies = [
 
 [[package]]
 name = "nya-server-core"
-version = "0.10.5"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "nya-proto",
@@ -2441,13 +2454,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hmac",
+ "libc",
  "nya-proto",
+ "nya-relay-proto",
  "prost",
  "quinn",
  "rand 0.8.8",
  "rcgen",
  "reed-solomon-simd",
  "rustls",
+ "serde",
+ "serde_json",
  "sha2",
  "socket2 0.5.10",
  "thiserror 2.0.21",
