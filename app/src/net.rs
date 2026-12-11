@@ -164,6 +164,7 @@ pub async fn connect_plan(
 }
 
 /// Connect and complete the handshake (and pairing if the host asks for it).
+#[allow(dead_code)]
 pub async fn connect(
     addr: SocketAddr,
     id: &Identity,
