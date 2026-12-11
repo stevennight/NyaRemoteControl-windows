@@ -84,8 +84,8 @@ pub enum UiEvent {
     /// A new decoded frame is ready in the frame store of this slot.
     Frame(u32),
     Reconnecting(String),
-    /// The session's connection: over TCP (QUIC over TCP) or UDP.
-    Transport { tcp: bool },
+    /// The session's connection: over TCP (QUIC over TCP) or UDP, plus full path label.
+    Transport { tcp: bool, label: String },
     Disconnected(String),
     Hotkey(Hotkey),
     ConnectDone(ConnectDone),
@@ -122,6 +122,8 @@ pub enum UiEvent {
     WebReply(u64, Result<serde_json::Value, String>),
     /// Background work of the "本机" section finished.
     Host(crate::app::host::HostEvent),
+    /// Completed relay health & zero-knowledge device discovery check `(optional_web_call_id, has_key, report)`.
+    DiscoveryDone(Option<u64>, bool, nya_transport::connect::DiscoveryReport),
     /// An event of one connection (session window), see `Ui::for_conn`.
     Conn(u64, Box<UiEvent>),
 }

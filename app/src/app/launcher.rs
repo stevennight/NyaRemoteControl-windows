@@ -47,6 +47,10 @@ struct HostJs<'a> {
     custom_name: bool,
     /// Own connection settings; `None` = the defaults.
     settings: Option<&'a Defaults>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fingerprint_short: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    online: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -122,20 +126,59 @@ impl App {
         }
     }
 
+    fn spawn_discovery_probe(&self, reply_id: Option<u64>) {
+        let relays = self.cfg.relays.clone();
+        let dkey = self.cfg.discovery_key.clone();
+        let ui = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let rep = nya_transport::connect::query_relays_and_discovery(&relays, &dkey).await;
+            let has_key = !dkey.trim().is_empty() && rep.relays.iter().any(|r| r.state == "online");
+            ui.send(UiEvent::DiscoveryDone(reply_id, has_key, rep));
+        });
+    }
+
     fn web_state(&self) -> Value {
+        let (has_presence, ref rep) = self.discovery;
+        let online_set: std::collections::HashSet<String> = rep
+            .online_fingerprints
+            .iter()
+            .map(|f| f.to_ascii_lowercase())
+            .collect();
+        let saved_fps: std::collections::HashSet<String> = self
+            .cfg
+            .hosts
+            .iter()
+            .filter(|h| !h.fingerprint.is_empty())
+            .map(|h| h.fingerprint.to_ascii_lowercase())
+            .collect();
         let hosts: Vec<HostJs> = self
             .cfg
             .hosts
             .iter()
-            .map(|h| HostJs {
-                name: &h.name,
-                address: &h.address,
-                paired: !h.fingerprint.is_empty(),
-                last_connected: h.last_connected,
-                server_name: &h.server_name,
-                custom_name: h.custom_name,
-                settings: h.settings.as_ref(),
+            .map(|h| {
+                let fp_parsed = nya_transport::Fingerprint::from_hex(&h.fingerprint);
+                let online = if has_presence && !h.fingerprint.is_empty() {
+                    Some(online_set.contains(&h.fingerprint.to_ascii_lowercase()))
+                } else {
+                    None
+                };
+                HostJs {
+                    name: &h.name,
+                    address: &h.address,
+                    paired: !h.fingerprint.is_empty(),
+                    last_connected: h.last_connected,
+                    server_name: &h.server_name,
+                    custom_name: h.custom_name,
+                    settings: h.settings.as_ref(),
+                    fingerprint_short: fp_parsed.map(|f| f.short()),
+                    online,
+                }
             })
+            .collect();
+        let unpaired_discovered: Vec<&nya_transport::connect::DiscoveredHost> = rep
+            .discovered
+            .iter()
+            .filter(|d| !saved_fps.contains(&d.fingerprint.to_ascii_lowercase()))
             .collect();
         json!({
             "version": crate::version(),
@@ -149,6 +192,10 @@ impl App {
             "decode": self.decode_summary,
             "hosts": hosts,
             "defaults": self.cfg.defaults,
+            "relays": self.cfg.relays,
+            "discovery_key": self.cfg.discovery_key,
+            "relay_status": rep.relays,
+            "discovered": unpaired_discovered,
         })
     }
 
@@ -238,7 +285,68 @@ impl App {
         }
         let args = |c: &Call| c.args::<Addr>().map_err(|e| e.to_string());
         Some(match c.cmd.as_str() {
-            "state" => Ok(self.web_state()),
+            "state" => {
+                if self.discovery.1.relays.is_empty() && self.cfg.relays.iter().any(|r| r.is_usable()) {
+                    self.spawn_discovery_probe(None);
+                }
+                Ok(self.web_state())
+            }
+            "refresh_discovery" => {
+                if self.cfg.relays.iter().all(|r| !r.is_usable()) {
+                    self.discovery = (false, Default::default());
+                    Ok(self.web_state())
+                } else {
+                    self.spawn_discovery_probe(Some(c.id));
+                    return None;
+                }
+            }
+            "set_relays" => {
+                #[derive(serde::Deserialize)]
+                struct Req {
+                    #[serde(default)]
+                    relays: Vec<nya_transport::RelayNodeConfig>,
+                    #[serde(default)]
+                    discovery_key: String,
+                }
+                let req = match serde_json::from_value::<Req>(c.args.clone()) {
+                    Ok(r) => r,
+                    Err(e) => return Some(Err(format!("设置格式不对：{e}"))),
+                };
+                self.cfg.relays = req.relays.clone();
+                self.cfg.discovery_key = req.discovery_key.trim().to_owned();
+                if let Err(e) = self.cfg.save(&self.data_dir) {
+                    return Some(Err(format!("保存失败：{e:#}")));
+                }
+                self.host.sync_client_relays(self.web.as_ref(), &req.relays, req.discovery_key.trim());
+                if self.cfg.relays.iter().all(|r| !r.is_usable()) {
+                    self.discovery = (false, Default::default());
+                    Ok(self.web_state())
+                } else {
+                    self.spawn_discovery_probe(Some(c.id));
+                    return None;
+                }
+            }
+            "set_host_address" => (|| {
+                let addr = c.args.get("address").and_then(Value::as_str).ok_or("缺少 address")?;
+                let new_addr = c.args.get("new_address").and_then(Value::as_str).unwrap_or("").trim();
+                let idx = self.cfg.find_index(addr).ok_or("设备不存在")?;
+                let target_addr = if new_addr.is_empty() {
+                    let fp = nya_transport::Fingerprint::from_hex(&self.cfg.hosts[idx].fingerprint)
+                        .ok_or("该设备尚未配对，不能清空直连地址")?;
+                    nya_transport::connect::format_fp_address(&fp)
+                } else {
+                    new_addr.to_owned()
+                };
+                if self.cfg.hosts.iter().enumerate().any(|(i, h)| i != idx && h.address == target_addr) {
+                    return Err("这个地址已经存在于另一台设备中".to_string());
+                }
+                let old_was_addr_name = !self.cfg.hosts[idx].custom_name && self.cfg.hosts[idx].name == self.cfg.hosts[idx].address;
+                self.cfg.hosts[idx].address = target_addr.clone();
+                if old_was_addr_name && !nya_transport::connect::is_fp_address(&target_addr) {
+                    self.cfg.hosts[idx].name = target_addr;
+                }
+                self.save_cfg()
+            })(),
             "start_page" => Ok(json!(self.start_page.take())),
             // Managing this computer as a host needs admin rights: reopen the app elevated.
             "relaunch_elevated" => (|| {
@@ -320,7 +428,10 @@ impl App {
                 .ok()
                 .flatten()
                 .filter(|t| t.len() < 4096)
-                .and_then(|t| nya_transport::invite::Invite::parse(&t).map(|i| i.to_link()))
+                .and_then(|t| {
+                    nya_transport::invite::Invite::parse(&t)
+                        .map(|i| i.to_link_with_relays(&nya_transport::invite::Invite::parse_relays(&t)))
+                })
                 .map_or(Value::Null, Value::String)),
             "fingerprint_ok" => {
                 let ok = c.args.get("ok").and_then(Value::as_bool).unwrap_or(false);

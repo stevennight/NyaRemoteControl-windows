@@ -41,6 +41,8 @@ pub struct State {
     pub prints: tokio::sync::broadcast::Sender<PathBuf>,
     /// File channels (TCP) the sessions wait for (FEATURE_TCP_FILES).
     pub file_channels: Arc<nya_transport::filechan::Expected>,
+    /// Live multi-relay presence agent for the active `MuxUdpSocket`.
+    pub relay_agent: Mutex<Option<nya_transport::relay_host::HostRelayAgent>>,
 }
 
 impl State {
@@ -62,6 +64,7 @@ impl State {
             updates: Default::default(),
             prints: tokio::sync::broadcast::channel(16).0,
             file_channels: Default::default(),
+            relay_agent: Mutex::new(None),
         })
     }
 
@@ -70,7 +73,18 @@ impl State {
     }
 
     pub fn set_config(&self, cfg: ServerConfig) {
+        let port = cfg.port;
+        let settings = nya_transport::relay_host::HostRelaySettings {
+            relays: cfg.relays.clone(),
+            discovery_key: cfg.discovery_key.clone(),
+            server_name: cfg.display_name(),
+            platform: "windows".into(),
+            listen_port: port,
+        };
         *self.cfg.lock().unwrap() = cfg;
+        if let Some(agent) = self.relay_agent.lock().unwrap().as_ref() {
+            agent.update(settings);
+        }
     }
 
     pub fn server_name(&self) -> String {
@@ -150,6 +164,23 @@ impl State {
                 viewers.push(s);
             }
         }
+        let relay_status = self
+            .relay_agent
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|a| {
+                a.statuses()
+                    .into_iter()
+                    .map(|rs| cpb::RelayNodeStatus {
+                        server: rs.server,
+                        state: rs.state,
+                        rtt_ms: rs.rtt_ms.unwrap_or(0),
+                        message: rs.message,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         cpb::Status {
             server_version: crate::version(),
             mode: self.mode as i32,
@@ -165,6 +196,7 @@ impl State {
             exe: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
             viewers,
             update: Some(self.updates.status()),
+            relay_status,
         }
     }
 }

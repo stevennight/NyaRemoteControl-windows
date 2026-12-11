@@ -166,6 +166,7 @@ pub struct Session {
     /// Connection mode (setting) and what the connection uses now.
     pub transport: crate::net::Transport,
     pub via_tcp: Option<bool>,
+    pub path_label: String,
     pub summary: Summary,
     last_tick: Instant,
     status_log: Instant,
@@ -270,6 +271,7 @@ impl Session {
             show_stats: false,
             transport: crate::net::Transport::Auto,
             via_tcp: None,
+            path_label: String::new(),
             summary: Summary::default(),
             last_tick: Instant::now(),
             status_log: Instant::now(),
@@ -810,7 +812,12 @@ impl Session {
                 crate::net::Transport::Udp => "仅 UDP",
                 crate::net::Transport::Tcp => "仅 TCP",
             };
-            lines.push(format!("连接：{}（{mode}）{path}", if tcp { "TCP" } else { "UDP" }));
+            let label = if self.path_label.is_empty() {
+                if tcp { "TCP" } else { "UDP" }
+            } else {
+                self.path_label.as_str()
+            };
+            lines.push(format!("连接：{label}（{mode}）{path}"));
         }
         for v in self.views.values() {
             lines.push(String::new());

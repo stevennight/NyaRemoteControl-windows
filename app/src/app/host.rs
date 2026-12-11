@@ -266,6 +266,12 @@ fn status_json(s: &cpb::Status) -> Value {
             "remote_addr": c.remote_addr, "since_unix": c.since_unix,
         })).collect::<Vec<_>>(),
         "recent": s.recent.iter().rev().take(30).map(|e| json!({ "unix": e.unix, "kind": event_kind(e.kind), "text": e.text })).collect::<Vec<_>>(),
+        "relay_status": s.relay_status.iter().map(|rs| json!({
+            "server": rs.server,
+            "state": rs.state,
+            "rtt_ms": (rs.rtt_ms > 0).then_some(rs.rtt_ms),
+            "message": rs.message,
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -425,7 +431,14 @@ impl Model {
             fingerprint: nya_transport::Fingerprint::from_hex(&self.fingerprint_hex),
             code: self.code.clone(),
         };
-        let link = invite.to_link();
+        let relay_servers: Vec<String> = self
+            .cfg
+            .relays
+            .iter()
+            .filter(|r| r.is_usable())
+            .map(|r| r.normalized_server())
+            .collect();
+        let link = invite.to_link_with_relays(&relay_servers);
         json!({ "link": link, "qr": invite::qr_svg(&link), "addresses": invite.addresses })
     }
 
@@ -481,6 +494,27 @@ impl HostPanel {
     pub fn tick(&mut self, web: Option<&WebUi>) {
         self.model.tick();
         self.push(web);
+    }
+
+    /// Automatically mirror client relay & discovery settings into the local host config
+    /// when `sync_client_relays` is enabled and we have admin access to the backend.
+    pub fn sync_client_relays(
+        &mut self,
+        web: Option<&WebUi>,
+        relays: &[nya_transport::RelayNodeConfig],
+        discovery_key: &str,
+    ) {
+        if !self.model.elevated || !self.model.cfg.sync_client_relays {
+            return;
+        }
+        let mut next = self.model.cfg.clone();
+        next.relays = relays.to_vec();
+        next.discovery_key = discovery_key.to_owned();
+        if self.model.with_backend(|b| b.set_config(&next)).is_ok() {
+            self.model.cfg = next;
+            self.model.refresh_status();
+            self.push(web);
+        }
     }
 
     /// Start a background job; its result answers call `id` and refreshes.

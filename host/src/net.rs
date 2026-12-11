@@ -23,16 +23,40 @@ use crate::hub::Hub;
 use crate::ipc_pb::{host_command::Cmd, host_event::Ev, FrameSent, SetAudio};
 use crate::state::{unix_now, State};
 
-/// Accept connections until the endpoint is closed.
 pub async fn serve_endpoint(endpoint: quinn::Endpoint, state: Arc<State>) -> Result<()> {
-    tracing::info!("listening on UDP {} (certificate {})", endpoint.local_addr()?, state.fingerprint);
+    serve_endpoint_with_path(endpoint, state, |_| nya_transport::PathKind::DirectUdp).await
+}
+
+/// Accept connections while resolving each peer's [`nya_transport::PathKind`] via `mux`
+/// (`None` = direct QUIC-over-TCP endpoint).
+pub async fn serve_endpoint_with_mux(
+    endpoint: quinn::Endpoint,
+    mux: Option<Arc<nya_transport::MuxUdpSocket>>,
+    state: Arc<State>,
+) -> Result<()> {
+    serve_endpoint_with_path(endpoint, state, move |addr| match &mux {
+        Some(m) => m.path_of(addr),
+        None => nya_transport::PathKind::DirectTcp,
+    })
+    .await
+}
+
+async fn serve_endpoint_with_path(
+    endpoint: quinn::Endpoint,
+    state: Arc<State>,
+    path_fn: impl Fn(std::net::SocketAddr) -> nya_transport::PathKind + Send + Sync + 'static,
+) -> Result<()> {
+    let path_fn = Arc::new(path_fn);
+    tracing::info!("listening on {} (certificate {})", endpoint.local_addr()?, state.fingerprint);
     while let Some(incoming) = endpoint.accept().await {
         let state = state.clone();
+        let path_fn = path_fn.clone();
         tokio::spawn(async move {
             let remote = incoming.remote_address();
             match incoming.await {
                 Ok(conn) => {
-                    if let Err(e) = handle(conn, &state).await {
+                    let path_kind = path_fn(conn.remote_address());
+                    if let Err(e) = handle(conn, path_kind, &state).await {
                         tracing::info!("{remote}: session ended: {e:#}");
                     }
                 }
@@ -136,7 +160,7 @@ async fn handshake(
     Ok((negotiated, hello))
 }
 
-async fn handle(conn: Connection, state: &State) -> Result<()> {
+async fn handle(conn: Connection, path_kind: nya_transport::PathKind, state: &State) -> Result<()> {
     let remote = conn.remote_address();
     let server_fp = auth_server_fp(&conn)?;
     let (mut send, mut recv) = timeout(Duration::from_secs(10), conn.accept_bi()).await.context("control stream timeout")??;
@@ -166,7 +190,7 @@ async fn handle(conn: Connection, state: &State) -> Result<()> {
         },
     );
     state.event(Kind::Connected, format!("{} 已连接（{remote}）", hello.client_name));
-    let result = run_session(&conn, send, recv, hub, att, &neg, state, &hello.client_name).await;
+    let result = run_session(&conn, &path_kind, send, recv, hub, att, &neg, state, &hello.client_name).await;
     hub.detach(token);
     state.session_ended(token);
     let why = match &result {
@@ -267,8 +291,8 @@ fn announce_drive(hub: &Hub, point: &str, added: bool) {
 }
 
 async fn run_session(
-
     conn: &Connection,
+    path_kind: &nya_transport::PathKind,
     send: SendStream,
     mut recv: RecvStream,
     hub: &Arc<Hub>,
@@ -371,7 +395,7 @@ async fn run_session(
         cancels: link.cancels().clone(),
     });
     let input_task = tokio::spawn(client_streams(conn.clone(), hub.clone(), file_ctx.clone()));
-    let file_channel_task = match (neg.has(Feature::TcpFiles), peer_fingerprint(conn)) {
+    let file_channel_task = match (neg.has(Feature::TcpFiles) && path_kind.is_direct(), peer_fingerprint(conn)) {
         (true, Some(client)) => {
             let place = state.file_channels.expect(client);
             let _ = ctl_tx.send(ctl(Msg::FileChannel(pb::FileChannel { token: place.token.clone() }))).await;
@@ -473,6 +497,13 @@ async fn run_session(
                     Some(Msg::StartStream(mut s)) => {
                         if !multi_on {
                             s.slot = 0;
+                        }
+                        if let Some(cap) = path_kind.relay_cap_kbps() {
+                            let ceiling = ((cap as u64 * 85) / 100).max(500) as u32;
+                            let cfg = s.config.get_or_insert_with(Default::default);
+                            if cfg.bitrate_kbps == 0 || cfg.bitrate_kbps > ceiling {
+                                cfg.bitrate_kbps = ceiling;
+                            }
                         }
                         replay.starts.insert(s.slot, s.clone());
                         if in_control {
@@ -677,7 +708,7 @@ async fn run_session(
                         // Adaptive bitrate works on the whole connection: its
                         // ceiling is the sum of the streams' configured rates.
                         stream_max.insert(s.slot, s.config.as_ref().map(|c| c.bitrate_kbps).unwrap_or(0));
-                        let max: u32 = stream_max.values().sum();
+                        let max: u32 = path_kind.clamp_video_kbps(stream_max.values().sum());
                         let main = replay.starts.get(&0);
                         let requested = main.and_then(|r| r.config.as_ref()).map(|c| c.bitrate_policy).unwrap_or(0);
                         let mode = s.config.as_ref().map(|c| c.mode).unwrap_or(0);

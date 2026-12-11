@@ -15,6 +15,9 @@ pub struct HostEntry {
     /// Pinned server certificate fingerprint (hex).
     #[serde(default)]
     pub fingerprint: String,
+    /// Last successful direct LAN / IPv6 `IP:Port` (cached automatically for offline LAN fallback).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_direct_addr: String,
     /// Unix seconds of the last successful connection (0 = never).
     #[serde(default)]
     pub last_connected: u64,
@@ -89,6 +92,8 @@ pub struct Defaults {
     /// How the session travels: "auto" (UDP; TCP when UDP does not connect
     /// or loses too much) | "udp" | "tcp" (QUIC over TCP).
     pub transport: String,
+    /// Routing path preference: "auto" | "direct" | "p2p" | "relay".
+    pub route_mode: String,
 }
 
 /// One folder shared with the host.
@@ -158,6 +163,7 @@ impl Default for Defaults {
             print_mode: "print".into(),
             hdr: true,
             transport: "auto".into(),
+            route_mode: "auto".into(),
         }
     }
 }
@@ -219,6 +225,12 @@ pub struct ClientConfig {
     /// Closing the launcher keeps the program in the tray (else it quits).
     #[serde(default = "yes")]
     pub close_to_tray: bool,
+    /// Configured P2P hole-punching / relay servers.
+    #[serde(default)]
+    pub relays: Vec<nya_transport::RelayNodeConfig>,
+    /// Optional zero-knowledge passphrase to discover own online hosts end-to-end encrypted.
+    #[serde(default)]
+    pub discovery_key: String,
     #[serde(default)]
     pub defaults: Defaults,
     #[serde(default)]
@@ -232,6 +244,8 @@ impl Default for ClientConfig {
             client_name: String::new(),
             check_updates: true,
             close_to_tray: true,
+            relays: Vec::new(),
+            discovery_key: String::new(),
             defaults: Defaults::default(),
             hosts: Vec::new(),
         }
@@ -282,21 +296,38 @@ impl ClientConfig {
         Ok(())
     }
 
-    /// Find by name or address.
+    /// Find index by name, address, or `fp:` certificate fingerprint.
+    pub fn find_index(&self, key: &str) -> Option<usize> {
+        let k = key.trim();
+        if let Some(i) = self.hosts.iter().position(|h| h.name == k || h.address == k) {
+            return Some(i);
+        }
+        let fp_part = k.strip_prefix("fp:").unwrap_or(k).trim();
+        if let Some(fp) = nya_transport::Fingerprint::from_hex(fp_part) {
+            let hex = fp.to_hex();
+            let short_addr = nya_transport::connect::format_fp_address(&fp);
+            return self.hosts.iter().position(|h| {
+                h.fingerprint.eq_ignore_ascii_case(&hex) || h.address.eq_ignore_ascii_case(&short_addr)
+            });
+        }
+        None
+    }
+
+    /// Find by name, address, or `fp:` certificate fingerprint.
     pub fn find(&self, key: &str) -> Option<&HostEntry> {
-        self.hosts.iter().find(|h| h.name == key || h.address == key)
+        self.find_index(key).map(|i| &self.hosts[i])
     }
 
     /// The settings to connect to `address` with.
     pub fn settings_for(&self, address: &str) -> Defaults {
-        self.hosts.iter().find(|h| h.address == address).and_then(|h| h.settings.clone()).unwrap_or_else(|| self.defaults.clone())
+        self.find(address).and_then(|h| h.settings.clone()).unwrap_or_else(|| self.defaults.clone())
     }
 
     /// Change the settings of a saved host (starting from the defaults).
     pub fn edit_settings(&mut self, address: &str, f: impl FnOnce(&mut Defaults)) -> bool {
-        let defaults = &self.defaults;
-        let Some(h) = self.hosts.iter_mut().find(|h| h.address == address) else { return false };
-        f(h.settings.get_or_insert_with(|| defaults.clone()));
+        let defaults = self.defaults.clone();
+        let Some(i) = self.find_index(address) else { return false };
+        f(self.hosts[i].settings.get_or_insert_with(|| defaults));
         true
     }
 
@@ -354,21 +385,74 @@ impl ClientConfig {
     /// Unless named here, the host is shown under the name it gives itself.
     /// Returns the host's name.
     pub fn connected(&mut self, address: &str, server_name: &str, fingerprint: String, now: u64) -> String {
-        let i = match self.hosts.iter().position(|h| h.address == address) {
+        self.connected_with_direct(address, server_name, fingerprint, None, now).0
+    }
+
+    /// Record a successful connection: merges into the single device card by exact non-`fp:`
+    /// address or certificate `fingerprint` so one computer never splits into two records.
+    /// Returns `(display_name, canonical_card_address)`.
+    pub fn connected_with_direct(
+        &mut self,
+        address: &str,
+        server_name: &str,
+        fingerprint: String,
+        direct_addr: Option<&str>,
+        now: u64,
+    ) -> (String, String) {
+        let parsed_fp = nya_transport::Fingerprint::from_hex(&fingerprint).or_else(|| {
+            address
+                .trim()
+                .strip_prefix("fp:")
+                .and_then(nya_transport::Fingerprint::from_hex)
+        });
+        let norm_addr = if nya_transport::connect::is_fp_address(address) {
+            parsed_fp
+                .map(|f| nya_transport::connect::format_fp_address(&f))
+                .unwrap_or_else(|| address.trim().to_owned())
+        } else {
+            address.trim().to_owned()
+        };
+
+        let existing = if !nya_transport::connect::is_fp_address(&norm_addr) {
+            self.hosts.iter().position(|h| h.address == norm_addr)
+        } else {
+            None
+        }
+        .or_else(|| {
+            (!fingerprint.is_empty()).then(|| {
+                self.hosts
+                    .iter()
+                    .position(|h| h.fingerprint.eq_ignore_ascii_case(&fingerprint))
+            })?
+        });
+
+        let i = match existing {
             Some(i) => i,
             None => {
-                self.hosts.push(HostEntry { address: address.to_owned(), custom_name: false, ..Default::default() });
+                self.hosts.push(HostEntry {
+                    address: norm_addr.clone(),
+                    custom_name: false,
+                    ..Default::default()
+                });
                 self.hosts.len() - 1
             }
         };
         let h = &mut self.hosts[i];
+        if !nya_transport::connect::is_fp_address(&norm_addr)
+            && nya_transport::connect::is_fp_address(&h.address)
+        {
+            h.address = norm_addr;
+        }
+        if let Some(da) = direct_addr.filter(|s| !s.is_empty()) {
+            h.last_direct_addr = da.to_owned();
+        }
         h.fingerprint = fingerprint;
         h.last_connected = now.max(h.last_connected);
         h.server_name = server_name.trim().to_owned();
         if !h.custom_name || h.name.is_empty() {
             self.hosts[i].name = self.automatic_name(i);
         }
-        self.hosts[i].name.clone()
+        (self.hosts[i].name.clone(), self.hosts[i].address.clone())
     }
 }
 

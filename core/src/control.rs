@@ -39,6 +39,17 @@ pub fn config_to_pb(c: &ServerConfig) -> cpb::Config {
         log_level: c.log_level.clone(),
         no_update_check: !c.check_updates,
         public_address: c.public_address.clone(),
+        relays: c
+            .relays
+            .iter()
+            .map(|r| cpb::RelayEntry {
+                server: r.server.clone(),
+                token: r.token.clone(),
+                enabled: r.enabled,
+            })
+            .collect(),
+        discovery_key: c.discovery_key.clone(),
+        custom_relays: !c.sync_client_relays,
     }
 }
 
@@ -56,6 +67,17 @@ pub fn config_from_pb(c: cpb::Config) -> ServerConfig {
         log_level: c.log_level,
         check_updates: !c.no_update_check,
         public_address: c.public_address,
+        sync_client_relays: !c.custom_relays,
+        relays: c
+            .relays
+            .into_iter()
+            .map(|r| nya_transport::RelayNodeConfig {
+                server: r.server,
+                token: r.token,
+                enabled: r.enabled,
+            })
+            .collect(),
+        discovery_key: c.discovery_key,
     }
 }
 

@@ -31,6 +31,12 @@ pub struct ServerConfig {
     /// forwarding, frp: `host:port`, comma separated), put in pairing links
     /// before the local IPs. Only the link uses it.
     pub public_address: String,
+    /// Follow this computer's client relay & discovery settings automatically.
+    pub sync_client_relays: bool,
+    /// Configured `nya-relay` nodes.
+    pub relays: Vec<nya_transport::RelayNodeConfig>,
+    /// Optional zero-knowledge passphrase to publish online presence encrypted end-to-end.
+    pub discovery_key: String,
 }
 
 impl Default for ServerConfig {
@@ -47,6 +53,9 @@ impl Default for ServerConfig {
             log_level: "info".into(),
             check_updates: true,
             public_address: String::new(),
+            sync_client_relays: true,
+            relays: Vec::new(),
+            discovery_key: String::new(),
         }
     }
 }

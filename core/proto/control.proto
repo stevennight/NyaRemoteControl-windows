@@ -106,6 +106,20 @@ message Status {
   string exe = 12;              // service executable
   repeated Session viewers = 13;  // clients watching (not operating)
   UpdateStatus update = 14;       // since 2
+  repeated RelayNodeStatus relay_status = 15; // since 3
+}
+
+message RelayEntry {
+  string server = 1;
+  string token = 2;
+  bool enabled = 3;
+}
+
+message RelayNodeStatus {
+  string server = 1;
+  string state = 2;
+  uint32 rtt_ms = 3;
+  string message = 4;
 }
 
 // ---- updates -----------------------------------------------------------------
@@ -194,6 +208,9 @@ message Config {
   string log_level = 9;
   bool no_update_check = 10;  // since 2; inverted so older tools keep the checks on
   string public_address = 11;  // addresses for pairing links besides the local IPs (port forwarding, frp)
+  repeated RelayEntry relays = 12; // since 3
+  string discovery_key = 13;       // since 3
+  bool custom_relays = 14;         // since 3; inverted sync_client_relays (false = sync_client_relays true)
 }
 
 // Replaces the whole config; the service validates, saves and applies it.

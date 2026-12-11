@@ -84,9 +84,13 @@ async fn listen(state: Arc<State>, identity: Identity) -> Result<()> {
             .bind
             .parse::<IpAddr>()
             .with_context(|| format!("监听地址 {:?} 无效", cfg.bind))
-            .and_then(|ip| nya_transport::endpoint::server_endpoint(SocketAddr::new(ip, cfg.port), &identity));
-        let endpoint = match bound {
-            Ok(ep) => ep,
+            .and_then(|ip| {
+                let mux = nya_transport::MuxUdpSocket::bind(SocketAddr::new(ip, cfg.port))?;
+                let ep = mux.server_endpoint(&identity)?;
+                Ok((mux, ep))
+            });
+        let (mux, endpoint) = match bound {
+            Ok(pair) => pair,
             Err(e) => {
                 let msg = format!("无法监听 UDP {}：{e:#}", cfg.port);
                 tracing::error!("{msg}");
@@ -99,7 +103,22 @@ async fn listen(state: Arc<State>, identity: Identity) -> Result<()> {
                 continue;
             }
         };
+        let actual_port = endpoint.local_addr().map(|a| a.port()).unwrap_or(cfg.port);
         state.set_listening(Ok(endpoint.local_addr().map(|a| a.to_string()).unwrap_or_default()));
+        let agent = nya_transport::relay_host::HostRelayAgent::spawn(
+            mux.clone(),
+            identity.clone(),
+            nya_transport::relay_host::HostRelaySettings {
+                relays: cfg.relays.clone(),
+                discovery_key: cfg.discovery_key.clone(),
+                server_name: cfg.display_name(),
+                platform: "windows".into(),
+                listen_port: actual_port,
+            },
+        );
+        if let Some(old_agent) = state.relay_agent.lock().unwrap().replace(agent.clone()) {
+            old_agent.stop();
+        }
         // TCP on the same port: the file channel (FEATURE_TCP_FILES) and whole
         // sessions over TCP (QUIC over TCP, a second QUIC endpoint served like
         // the UDP one). Without TCP everything still works over UDP, so a
@@ -127,17 +146,18 @@ async fn listen(state: Arc<State>, identity: Identity) -> Result<()> {
             let (ep, state) = (tunnel_ep.clone(), state.clone());
             async move {
                 match ep {
-                    Some(ep) => net::serve_endpoint(ep, state).await,
+                    Some(ep) => net::serve_endpoint_with_mux(ep, None, state).await,
                     None => std::future::pending().await,
                 }
             }
         };
         tokio::select! {
-            r = net::serve_endpoint(endpoint.clone(), state.clone()) => return r,
+            r = net::serve_endpoint_with_mux(endpoint.clone(), Some(mux.clone()), state.clone()) => return r,
             r = over_tcp => return r,
             _ = tcp => {}
             _ = state.rebind.notified() => {
                 tracing::info!("listen address changed; re-binding");
+                agent.stop();
                 endpoint.close(0u32.into(), "被控端的监听地址已更改".as_bytes());
                 if let Some(ep) = &tunnel_ep {
                     ep.close(0u32.into(), "被控端的监听地址已更改".as_bytes());

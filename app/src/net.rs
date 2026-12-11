@@ -35,6 +35,9 @@ pub struct Link {
     pub server_fp: Fingerprint,
     /// QUIC over TCP (else UDP).
     pub via_tcp: bool,
+    pub path: nya_transport::PathKind,
+    pub direct_addr: Option<SocketAddr>,
+    pub keepalive: Option<Arc<dyn Send + Sync>>,
 }
 
 /// How a session travels (setting `transport`).
@@ -62,6 +65,14 @@ impl Transport {
             Self::Auto => "auto",
             Self::Udp => "udp",
             Self::Tcp => "tcp",
+        }
+    }
+
+    pub fn to_pref(self, prefer_tcp: bool) -> nya_transport::connect::TransportPref {
+        match self {
+            Self::Auto => nya_transport::connect::TransportPref::Auto { prefer_tcp },
+            Self::Udp => nya_transport::connect::TransportPref::Udp,
+            Self::Tcp => nya_transport::connect::TransportPref::Tcp,
         }
     }
 }
@@ -132,6 +143,24 @@ async fn open(addr: SocketAddr, id: &Identity, pinned: Option<Fingerprint>, mode
 
 fn ctl(m: Msg) -> pb::ControlMsg {
     pb::ControlMsg { msg: Some(m) }
+}
+
+/// Connect using the unified multi-path connector (Direct / LAN -> P2P Hole Punch -> Multi-Relay).
+pub async fn connect_plan(
+    plan: nya_transport::connect::ConnectPlan,
+    id: &Identity,
+    client_name: &str,
+    prompt: Option<PairPrompt>,
+) -> Result<Link> {
+    let pinned = plan.pinned;
+    let opened = nya_transport::connect::connect_smart(plan, id).await?;
+    let via_tcp = opened.path.via_tcp();
+    let addr = opened.direct_addr.unwrap_or_else(|| opened.conn.remote_address());
+    let mut link = handshake(addr, (opened.endpoint, opened.conn, via_tcp), id, pinned, client_name, prompt).await?;
+    link.path = opened.path;
+    link.direct_addr = opened.direct_addr;
+    link.keepalive = opened.keepalive;
+    Ok(link)
 }
 
 /// Connect and complete the handshake (and pairing if the host asks for it).
@@ -239,7 +268,24 @@ async fn handshake(
     } else if pinned.is_none() {
         tracing::warn!("被控端已认识本机但本机没有保存它的指纹；将信任并保存 {server_fp}");
     }
-    Ok(Link { endpoint, conn, send, recv, neg, welcome, server_fp, via_tcp })
+    let path = if via_tcp {
+        nya_transport::PathKind::DirectTcp
+    } else {
+        nya_transport::PathKind::DirectUdp
+    };
+    Ok(Link {
+        endpoint,
+        conn,
+        send,
+        recv,
+        neg,
+        welcome,
+        server_fp,
+        via_tcp,
+        path,
+        direct_addr: Some(addr),
+        keepalive: None,
+    })
 }
 
 /// Everything needed to (re)start the session.
@@ -274,6 +320,9 @@ impl VideoRoutes {
 
 pub struct Params {
     pub addr: SocketAddr,
+    pub direct_targets: Vec<String>,
+    pub relays: Vec<nya_transport::RelayNodeConfig>,
+    pub route_mode: nya_transport::RouteMode,
     pub pinned: Fingerprint,
     pub identity: Identity,
     pub name: String,
@@ -316,17 +365,28 @@ pub async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedRece
     loop {
         let l = match link.take() {
             Some(l) => l,
-            None => match connect(
-                p.addr,
-                &p.identity,
-                Some(p.pinned),
-                &p.name,
-                None,
-                next.take().unwrap_or(p.transport),
-                p.prefer_tcp_until.is_some_and(|t| Instant::now() < t),
-            )
-            .await
-            {
+            None => {
+                let transport_mode = next.take().unwrap_or(p.transport);
+                let prefer_tcp = p.prefer_tcp_until.is_some_and(|t| Instant::now() < t);
+                let targets = if p.direct_targets.is_empty() {
+                    vec![p.addr.to_string()]
+                } else {
+                    p.direct_targets.clone()
+                };
+                match connect_plan(
+                    nya_transport::connect::ConnectPlan {
+                        direct_targets: targets,
+                        pinned: Some(p.pinned),
+                        relays: p.relays.clone(),
+                        route_mode: p.route_mode,
+                        transport: transport_mode.to_pref(prefer_tcp),
+                    },
+                    &p.identity,
+                    &p.name,
+                    None,
+                )
+                .await
+                {
                 Ok(l) => l,
                 Err(e) => {
                     let since = *lost_since.get_or_insert_with(Instant::now);
@@ -349,6 +409,7 @@ pub async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedRece
                         }
                     }
                     continue;
+                }
                 }
             },
         };
@@ -401,9 +462,19 @@ fn track(p: &mut Params, m: &pb::ControlMsg) {
 }
 
 async fn run(link: Link, p: &mut Params, cmds: &mut mpsc::UnboundedReceiver<NetCmd>, sinks: &Sinks) -> End {
-    let Link { endpoint: _endpoint, conn, mut send, mut recv, neg, via_tcp, .. } = link;
+    let Link {
+        endpoint: _endpoint,
+        conn,
+        mut send,
+        mut recv,
+        neg,
+        via_tcp,
+        path,
+        keepalive: _keepalive,
+        ..
+    } = link;
     sinks.ui.send(UiEvent::Connected);
-    sinks.ui.send(UiEvent::Transport { tcp: via_tcp });
+    sinks.ui.send(UiEvent::Transport { tcp: via_tcp, label: path.label() });
     // Auto: since when the host has reported bad loss on UDP.
     let mut bad_since: Option<Instant> = None;
     // Auto, on TCP: try UDP again now and then.
@@ -557,7 +628,7 @@ async fn run(link: Link, p: &mut Params, cmds: &mut mpsc::UnboundedReceiver<NetC
                         tracing::info!("the host cancelled transfer {:016x}", c.transfer_id);
                         cancel_transfer(&files_link, &sinks.clip, c.transfer_id, "被控端取消了传输");
                     }
-                    Some(Msg::FileChannel(fc)) if neg.has(Feature::TcpFiles) => {
+                    Some(Msg::FileChannel(fc)) if neg.has(Feature::TcpFiles) && path.is_direct() => {
                         // Same address and port as QUIC (a port forward needs both).
                         let addr = conn.remote_address();
                         let (identity, pinned, link) = (p.identity.clone(), p.pinned, files_link.clone());

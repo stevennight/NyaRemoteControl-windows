@@ -291,10 +291,14 @@ fn mode_menu(ui: &mut egui::Ui, s: &Session, actions: &mut Vec<Action>) {
         );
     }
     ui.separator();
-    let now = match s.via_tcp {
-        Some(true) => "（现在：TCP）",
-        Some(false) => "（现在：UDP）",
-        None => "",
+    let now = if !s.path_label.is_empty() {
+        format!("（现在：{}）", s.path_label)
+    } else {
+        match s.via_tcp {
+            Some(true) => "（现在：TCP）".to_owned(),
+            Some(false) => "（现在：UDP）".to_owned(),
+            None => String::new(),
+        }
     };
     ui.label(RichText::new(format!("连接方式{now}")).small().color(DIM));
     use crate::net::Transport;

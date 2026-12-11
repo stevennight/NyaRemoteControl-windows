@@ -93,6 +93,8 @@ pub struct App {
     phase: Phase,
     /// Hardware decoding of this computer, for the launcher.
     decode_summary: String,
+    /// Latest relay health & zero-knowledge discovery snapshot `(has_presence_key, report)`.
+    discovery: (bool, nya_transport::connect::DiscoveryReport),
     session: Option<Session>,
     pending: Option<Pending>,
     attempt: u64,
@@ -265,6 +267,7 @@ impl App {
             // Filled in by a worker thread: the check uses multithreaded COM,
             // which must stay off the UI thread (winit needs OLE there).
             decode_summary: "正在检测硬件解码…".into(),
+            discovery: (false, Default::default()),
             session: None,
             pending: None,
             attempt: 0,
@@ -520,19 +523,33 @@ impl App {
         if let Some(invite) = p.invite.clone() {
             return self.start_connect_invite(p, invite);
         }
+        let entry = self.cfg.find(&p.address).cloned();
         let pinned = if p.reverify {
             None
         } else {
-            self.cfg
-                .hosts
-                .iter()
-                .find(|h| h.address == p.address)
+            entry
+                .as_ref()
                 .and_then(|h| Fingerprint::from_hex(&h.fingerprint))
+                .or_else(|| {
+                    p.address
+                        .trim()
+                        .strip_prefix("fp:")
+                        .and_then(Fingerprint::from_hex)
+                })
         };
+        let mut direct_targets = vec![p.address.clone()];
+        if let Some(h) = &entry {
+            if !h.last_direct_addr.is_empty() && !direct_targets.contains(&h.last_direct_addr) {
+                direct_targets.push(h.last_direct_addr.clone());
+            }
+        }
+        let d_settings = self.cfg.settings_for(&p.address);
+        let transport = net::Transport::parse(&d_settings.transport);
+        let route_mode = nya_transport::RouteMode::parse(&d_settings.route_mode);
+        let relays = self.cfg.relays.clone();
         self.attempt += 1;
         let attempt = self.attempt;
-        let (id, name, ui, address) = (self.identity.clone(), self.client_name(), self.ui_tx.clone(), p.address.clone());
-        let transport = net::Transport::parse(&self.cfg.settings_for(&p.address).transport);
+        let (id, name, ui) = (self.identity.clone(), self.client_name(), self.ui_tx.clone());
         let ui2 = ui.clone();
         let prompt: PairPrompt = Arc::new(move || {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -540,10 +557,18 @@ impl App {
             rx.recv().ok().flatten()
         });
         let task = self.rt.spawn(async move {
-            let res = async {
-                let addr = nya_transport::endpoint::resolve(&address, nya_proto::DEFAULT_PORT)?;
-                net::connect(addr, &id, pinned, &name, Some(prompt), transport, false).await
-            }
+            let res = net::connect_plan(
+                nya_transport::connect::ConnectPlan {
+                    direct_targets,
+                    pinned,
+                    relays,
+                    route_mode,
+                    transport: transport.to_pref(false),
+                },
+                &id,
+                &name,
+                Some(prompt),
+            )
             .await;
             let (result, pin_mismatch) = match res {
                 Ok(l) => (Ok(Box::new(l)), false),
@@ -566,12 +591,31 @@ impl App {
         let attempt = self.attempt;
         let (id, name, ui) = (self.identity.clone(), self.client_name(), self.ui_tx.clone());
         let transport = net::Transport::parse(&self.cfg.settings_for(&p.address).transport);
+        let relays = self.cfg.relays.clone();
         let code = invite.code.clone();
         let prompt: PairPrompt = Arc::new(move || Some(code.clone()));
         let task = self.rt.spawn(async move {
-            let res = net::connect_any(&invite.addresses, &id, invite.fingerprint, &name, Some(prompt), transport).await;
+            let res = net::connect_plan(
+                nya_transport::connect::ConnectPlan {
+                    direct_targets: invite.addresses.clone(),
+                    pinned: invite.fingerprint,
+                    relays,
+                    route_mode: nya_transport::RouteMode::Auto,
+                    transport: transport.to_pref(false),
+                },
+                &id,
+                &name,
+                Some(prompt),
+            )
+            .await;
             let (result, address) = match res {
-                Ok((a, l)) => (Ok(Box::new(l)), Some(a)),
+                Ok(l) => {
+                    let chosen = l
+                        .direct_addr
+                        .map(|a| a.to_string())
+                        .or_else(|| invite.addresses.first().cloned());
+                    (Ok(Box::new(l)), chosen)
+                }
                 Err(e) => (Err(format!("{e:#}")), None),
             };
             ui.send(UiEvent::ConnectDone(ConnectDone { attempt, result, pin_mismatch: false, address }));
@@ -633,10 +677,19 @@ impl App {
             return;
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let new_host = !self.cfg.hosts.iter().any(|h| h.address == p.address);
-        let mut label = self.cfg.connected(&p.address, &link.welcome.server_name, link.server_fp.to_hex(), now);
+        let fp_hex = link.server_fp.to_hex();
+        let new_host = self.cfg.find(&p.address).is_none()
+            && !self.cfg.hosts.iter().any(|h| h.fingerprint.eq_ignore_ascii_case(&fp_hex));
+        let direct_str = link.direct_addr.map(|a| a.to_string());
+        let (mut label, canonical_key) = self.cfg.connected_with_direct(
+            &p.address,
+            &link.welcome.server_name,
+            fp_hex,
+            direct_str.as_deref(),
+            now,
+        );
         if let (true, Some(name)) = (new_host, &p.name) {
-            if let Some(i) = self.cfg.hosts.iter().position(|h| h.address == p.address) {
+            if let Some(i) = self.cfg.find_index(&canonical_key) {
                 if self.cfg.rename(i, name).is_ok() {
                     label = self.cfg.hosts[i].name.clone();
                 }
@@ -647,12 +700,12 @@ impl App {
         }
         self.push_state();
         let Some(dev) = self.renderer.as_ref().map(|r| r.dev.clone()) else { return };
-        let mut d = self.cfg.settings_for(&p.address);
+        let mut d = self.cfg.settings_for(&canonical_key);
         if let Some(o) = &p.overrides {
             o.apply(&mut d);
         }
         self.sd = d.clone();
-        self.session_host = p.address.clone();
+        self.session_host = canonical_key.clone();
         let monitor_fps = self
             .window
             .as_ref()
@@ -665,8 +718,17 @@ impl App {
         let vd_supported = link.neg.has(pb::Feature::VirtualDisplay);
         let choice = DisplayChoice { count: d.vd_count, physical_off: d.physical_off, block_input: d.block_input };
         let vd = if vd_supported { self.setup_request(choice, d.fullscreen) } else { None };
+        let mut direct_targets = vec![canonical_key];
+        if let Some(da) = direct_str {
+            if !direct_targets.contains(&da) {
+                direct_targets.push(da);
+            }
+        }
         let params = Params {
             addr: link.conn.remote_address(),
+            direct_targets,
+            relays: self.cfg.relays.clone(),
+            route_mode: nya_transport::RouteMode::parse(&d.route_mode),
             pinned: link.server_fp,
             identity: self.identity.clone(),
             name: self.client_name(),
@@ -1500,6 +1562,17 @@ impl ApplicationHandler<UiEvent> for App {
                     w.reply(id, r);
                 }
             }
+            UiEvent::DiscoveryDone(reply_id, has_key, report) => {
+                self.discovery = (has_key, report);
+                let state = self.web_state();
+                if let Some(id) = reply_id {
+                    if let Some(w) = &self.web {
+                        w.reply(id, Ok(state));
+                    }
+                } else {
+                    self.push_state();
+                }
+            }
             UiEvent::OpenLink(link) => self.offer_invite(&link),
             UiEvent::NeedPairing(tx) => {
                 self.pair_reply = Some(tx);
@@ -1656,7 +1729,10 @@ impl ApplicationHandler<UiEvent> for App {
                         show_capture_note(&mut s.capture_note, &mut s.status, &st.capture_note);
                         s.server_stats = Some(st);
                     }
-                    UiEvent::Transport { tcp } => s.via_tcp = Some(tcp),
+                    UiEvent::Transport { tcp, label } => {
+                        s.via_tcp = Some(tcp);
+                        s.path_label = label;
+                    }
                     UiEvent::Clipboard(t) => s.clipboard_from_host(t),
                     UiEvent::Reconnecting(msg) => {
                         s.status = format!("连接中断，正在重连…（{msg}）");
